@@ -1,0 +1,47 @@
+[package]
+name = "drone-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94.1"
+description = "DRONE: an open source, bring-your-own-key coding agent for your terminal"
+license = "MIT"
+repository = "https://github.com/duaomak-hub/DRONE-cli"
+readme = "README.md"
+keywords = ["ai", "agent", "cli", "coding", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "drone"
+path = "src/main.rs"
+
+[dependencies]
+anstream = "1"
+anthropic = "0.5"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+dunce = "1"
+globset = "0.4"
+ignore = "0.4"
+regex = "1"
+reqwest = { version = "0.13", features = ["json"] }
+rpassword = "8"
+rustyline = "19"
+serde = { version = "1", features = ["derive"] }
+# preserve_order: replayed assistant turns must keep the exact shape the API sent.
+serde_json = { version = "1", features = ["preserve_order"] }
+similar = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
+toml = "1"
+toml_edit = "0.25"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
