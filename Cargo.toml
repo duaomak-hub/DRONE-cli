@@ -1,6 +1,6 @@
 [package]
 name = "drone-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94.1"
 description = "DRONE: an open source, bring-your-own-key coding agent for your terminal"
@@ -31,9 +31,11 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: replayed assistant turns must keep the exact shape the API sent.
 serde_json = { version = "1", features = ["preserve_order"] }
 similar = "3"
+terminal_size = "0.4.4"
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 toml = "1"
 toml_edit = "0.25"
+unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

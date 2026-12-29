@@ -86,7 +86,7 @@ machine that you can afford to lose.
 
 ## Inside a conversation
 
-`/model`, `/models`, `/provider`, `/mode`, `/compact`, `/clear`, `/usage`, `/help`, `/exit`. Ctrl+C stops the model or
+`/model`, `/models`, `/provider`, `/mode`, `/compact`, `/clear`, `/usage`, `/help`, `/exit`; Tab completes them. Ctrl+C stops the model or
 the running command. When DRONE asks for approval, you can also type what it should do instead.
 
 You can change provider in the middle of a conversation: the new model gets a transcript of it. Long conversations are

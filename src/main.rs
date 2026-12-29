@@ -3,6 +3,8 @@
 mod agent;
 mod config;
 mod history;
+mod input;
+mod markdown;
 mod provider;
 mod shell;
 mod tools;
@@ -16,7 +18,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rustyline::error::ReadlineError;
 
-use agent::{Agent, Editor, Outcome};
+use agent::{Agent, Outcome};
+use input::Editor;
 use config::{Config, Mode, Provider};
 use provider::{Backend, Settings};
 use shell::Shell;
@@ -150,9 +153,16 @@ fn login(config: &Config, name: Option<String>) -> Result<Provider> {
         None if !agent::can_ask() => bail!("say which provider: drone login <{}>", names.join("|")),
         None => {
             for (i, name) in names.iter().enumerate() {
-                eprintln!("  {CYAN}{:>2}{RESET} {name}", i + 1);
+                let p = config.provider(name)?;
+                let state = match (p.key.is_some(), p.needs_key) {
+                    (true, _) => "has a key",
+                    (false, true) => "",
+                    (false, false) => "runs on your computer, no key",
+                };
+                eprintln!("  {CYAN}{:>2}{RESET}  {name:<12} {DIM}{state}{RESET}", i + 1);
             }
-            let answer = Editor::new()?.readline("Provider (number or name): ")?;
+            eprintln!("\n  Provider, by number or name");
+            let answer = input::editor()?.readline(&input::prompt("  › "))?;
             let answer = answer.trim();
             answer
                 .parse::<usize>()
@@ -273,18 +283,17 @@ fn read_input(optional: bool) -> Result<String> {
 }
 
 async fn repl(mut agent: Agent, config: &Config, mut prompt: Option<String>) -> Result<()> {
-    let mut editor = Editor::new()?;
+    let mut editor = input::editor()?;
     let past = config::home()?.join("prompts.txt");
     let _ = editor.load_history(&past);
-    agent.editor = Some(Editor::new()?);
+    agent.editor = Some(input::editor()?);
 
-    eprintln!(
-        "{CYAN}{BOLD}DRONE{RESET} {DIM}v{}{RESET}  {} {DIM}via{RESET} {}",
-        env!("CARGO_PKG_VERSION"),
-        agent.settings.model,
-        agent.provider.name
+    ui::banner(
+        &agent.settings.model,
+        &agent.provider.name,
+        &agent.workspace.root.display().to_string(),
+        agent.mode.name(),
     );
-    ui::note(&format!("{}\nmode: {}   /help for commands\n", agent.workspace.root.display(), agent.mode.name()));
 
     let mut exiting = false;
     loop {
@@ -315,11 +324,16 @@ async fn repl(mut agent: Agent, config: &Config, mut prompt: Option<String>) -> 
         let result = match input.strip_prefix('/') {
             Some("exit" | "quit") => return Ok(()),
             Some(command) => slash(&mut agent, config, command).await,
-            None => agent.run(input).await.map(|outcome| {
-                if outcome == Outcome::Interrupted {
-                    ui::note("Stopped.");
-                }
-            }),
+            None => {
+                let (started, before) = (std::time::Instant::now(), agent.total);
+                agent.run(input).await.map(|outcome| {
+                    let stopped = if outcome == Outcome::Interrupted { "Stopped · " } else { "" };
+                    let input = ui::short_number(agent.total.input - before.input);
+                    let output = ui::short_number(agent.total.output - before.output);
+                    eprintln!();
+                    ui::note(&format!("{stopped}{}s · {input} tokens in · {output} out", started.elapsed().as_secs()));
+                })
+            }
         };
         if let Err(e) = result {
             ui::error(&format!("{e:#}"));
@@ -331,9 +345,9 @@ async fn repl(mut agent: Agent, config: &Config, mut prompt: Option<String>) -> 
 /// Reads a message. A line that ends with a backslash continues on the next one.
 fn read_message(editor: &mut Editor, mode: Mode) -> rustyline::Result<String> {
     let mut message = String::new();
-    let mut prompt = if mode == Mode::Ask { "> ".to_string() } else { format!("{}> ", mode.name()) };
+    let mut prompt = if mode == Mode::Ask { "› ".to_string() } else { format!("{} › ", mode.name()) };
     loop {
-        let line = editor.readline(&prompt)?;
+        let line = editor.readline(&input::prompt(&prompt))?;
         match line.strip_suffix('\\') {
             Some(line) => message += &format!("{line}\n"),
             None => return Ok(message + &line),
@@ -342,26 +356,17 @@ fn read_message(editor: &mut Editor, mode: Mode) -> rustyline::Result<String> {
     }
 }
 
-const HELP: &str = "\
-/model [id]             show or change the model
-/models                 list the provider's models
-/provider [name] [id]   show or change the provider
-/mode [plan|ask|edit|full]
-                        plan: read only     ask: approve edits and commands
-                        edit: approve commands     full: approve nothing
-/compact                summarize the conversation to free up space
-/clear                  start a new conversation
-/usage                  show the tokens used
-/exit                   leave (or Ctrl+D)
-
-End a line with \\ to continue on the next. Ctrl+C stops the model.";
-
 async fn slash(agent: &mut Agent, config: &Config, command: &str) -> Result<()> {
     let mut words = command.split_whitespace();
     let name = words.next().unwrap_or_default();
     let (first, second) = (words.next(), words.next());
     match (name, first) {
-        ("help", _) => eprintln!("{HELP}"),
+        ("help", _) => {
+            eprintln!();
+            for (command, text) in input::HELP {
+                eprintln!("  {CYAN}{command:<23}{RESET} {text}");
+            }
+        }
         ("model", None) => eprintln!("{}", agent.settings.model),
         ("model", Some(model)) => {
             agent.settings.model = model.into();

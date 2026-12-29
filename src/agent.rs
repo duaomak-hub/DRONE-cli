@@ -10,11 +10,11 @@ use rustyline::error::ReadlineError;
 
 use crate::config::{Mode, Provider};
 use crate::history::{History, Item, Session, ToolCall, ToolOutput};
+use crate::input::{self, Editor};
+use crate::markdown::Markdown;
 use crate::provider::{Backend, Event, Reply, Request, Settings, Stop, ToolSpec, Usage};
 use crate::tools::{self, Action, Risk, Workspace};
-use crate::ui::{self, BOLD, DIM, RESET, YELLOW};
-
-pub type Editor = rustyline::DefaultEditor;
+use crate::ui::{self, BOLD, CYAN, DIM, RESET, YELLOW};
 
 pub struct Agent {
     pub provider: Provider,
@@ -175,30 +175,36 @@ impl Agent {
 
     /// Sends the conversation and shows the reply. Returns `None` if the user pressed Ctrl+C.
     async fn ask(&self, items: &[Item], show: bool) -> Result<Option<Reply>> {
-        let mut status = ui::Status::start("thinking… (Ctrl+C to stop)");
+        let mut status = ui::Status::start("Thinking");
+        // Scripts get the reply exactly as the model wrote it.
+        let mut markdown = std::io::stdout().is_terminal().then(|| Markdown::new(ui::width()));
         let mut line_open = false;
+        let mut started = false;
         let mut sink = |event: Event<'_>| {
-            status.clear();
-            if !show {
+            let empty = matches!(event, Event::Text(t) | Event::Progress(t) if t.trim().is_empty());
+            if !show || (empty && !started) {
                 return;
+            }
+            status.clear();
+            if !std::mem::replace(&mut started, true) {
+                eprintln!();
             }
             match event {
                 Event::Text(text) => {
-                    print!("{}", ui::clean(text));
-                    let _ = std::io::stdout().flush();
+                    let text = ui::clean(text);
                     line_open = !text.ends_with('\n');
-                }
-                Event::Progress(text) if text.trim().is_empty() => {}
-                Event::Progress(text) => {
-                    if std::mem::take(&mut line_open) {
-                        println!();
+                    match &mut markdown {
+                        Some(markdown) => print!("{}", markdown.push(&text)),
+                        None => print!("{text}"),
                     }
+                    let _ = std::io::stdout().flush();
+                }
+                Event::Progress(text) => {
+                    end_line(&mut markdown, &mut line_open);
                     anstream::eprint!("{DIM}{}{RESET}", ui::clean(text));
                 }
                 Event::Notice(text) => {
-                    if std::mem::take(&mut line_open) {
-                        println!();
-                    }
+                    end_line(&mut markdown, &mut line_open);
                     ui::warn(&text);
                 }
             }
@@ -209,9 +215,7 @@ impl Agent {
             _ = tokio::signal::ctrl_c() => None,
         };
         status.clear();
-        if line_open {
-            println!();
-        }
+        end_line(&mut markdown, &mut line_open);
         result.transpose()
     }
 
@@ -249,6 +253,7 @@ impl Agent {
     async fn call_tools(&mut self, calls: Vec<ToolCall>) -> (Vec<ToolOutput>, bool) {
         let mut results = Vec::new();
         let mut interrupted = false;
+        eprintln!();
         for call in calls {
             // Every call needs an answer, or the provider rejects the conversation.
             let (text, is_error) = if interrupted {
@@ -265,8 +270,10 @@ impl Agent {
             };
             if call.name == "run_command" {
                 ui::command_result(&text, is_error);
+            } else if is_error {
+                ui::tool_result(&text, true);
             } else {
-                ui::tool_result(&text, is_error);
+                ui::tool_result(&summary(&call.name, &text), false);
             }
             results.push(ToolOutput { id: call.id, name: call.name, text, is_error });
         }
@@ -285,25 +292,32 @@ impl Agent {
                 return Err(e);
             }
         };
-        ui::tool(&call.name, &self.describe(&action));
+        let (label, detail) = self.describe(&action);
+        ui::tool(label, &detail);
         match self.approve(&action)? {
             Decision::Allow => {}
             Decision::Deny(reason) => return Ok(Some((reason, false))),
             Decision::Interrupt => return Ok(None),
         }
+        let _status = ui::Status::start("Running");
         tokio::select! {
             result = self.workspace.run(action) => result.map(Some),
             _ = tokio::signal::ctrl_c() => Ok(None),
         }
     }
 
-    fn describe(&self, action: &Action) -> String {
+    fn describe(&self, action: &Action) -> (&'static str, String) {
+        let show = |path| self.workspace.show(path);
         match action {
-            Action::Read { path, .. } | Action::List { path } | Action::Write { path, .. } => self.workspace.show(path),
-            Action::Glob { pattern, path } | Action::Grep { pattern, path, .. } => {
-                format!("{pattern} in {}", self.workspace.show(path))
-            }
-            Action::Command { command, .. } => command.clone(),
+            Action::Read { path, .. } => ("Read", show(path)),
+            Action::List { path } => ("List", show(path)),
+            Action::Write { path, old, new } => match old {
+                Some(old) => ("Edit", format!("{}  {}", show(path), ui::diff_size(old, new))),
+                None => ("Create", format!("{}  {}", show(path), ui::diff_size("", new))),
+            },
+            Action::Glob { pattern, path } => ("Find", format!("{pattern} in {}", show(path))),
+            Action::Grep { pattern, path, .. } => ("Search", format!("{pattern} in {}", show(path))),
+            Action::Command { command, .. } => ("Run", command.clone()),
         }
     }
 
@@ -330,22 +344,35 @@ impl Agent {
             ));
         };
 
+        eprintln!();
         if let Action::Command { command, .. } = action {
-            // In full, over as many lines as it takes: the line above may be shortened.
-            for line in ui::clean(command).lines() {
-                eprintln!("  {BOLD}{line}{RESET}");
+            // The line above may be shortened, and nobody should approve what they can not see.
+            let full = ui::clean(command.trim());
+            if full != ui::one_line(command, 100) {
+                for line in full.lines() {
+                    eprintln!("  {DIM}│{RESET} {line}");
+                }
             }
         }
-        if let Risk::High(reason @ ("outside the workspace" | "inside .git, where files can run commands")) = &risk {
-            eprintln!("  {YELLOW}{reason}{RESET}");
+        if let Risk::High(reason) = &risk
+            && !reason.is_empty()
+        {
+            eprintln!("  {YELLOW}This is {reason}.{RESET}");
         }
         let always = match (action, &risk) {
-            (Action::Command { .. }, _) => ", (a)lways this command",
-            (_, Risk::Edit) => ", (a)ll edits from now on",
+            (Action::Command { .. }, _) => "always this command",
+            (_, Risk::Edit) => "all edits from now on",
             _ => "",
         };
+        let key = |key: &str, text: &str| format!("{CYAN}{BOLD}{key}{RESET} {text}   ");
+        let always_key = if always.is_empty() { String::new() } else { key("a", always) };
+        eprintln!(
+            "  {YELLOW}{BOLD}Allow?{RESET}   {}{always_key}{}{DIM}or say what to do instead{RESET}",
+            key("y", "yes"),
+            key("n", "no")
+        );
         loop {
-            let answer = match editor.readline(&format!("  Allow? (y)es{always}, (n)o, or say what to do instead: ")) {
+            let answer = match editor.readline(&input::prompt("  › ")) {
                 Ok(answer) => answer,
                 Err(ReadlineError::Interrupted | ReadlineError::Eof) => return Ok(Decision::Interrupt),
                 Err(e) => return Err(e.into()),
@@ -366,6 +393,35 @@ impl Agent {
                 _ => return Ok(Decision::Deny(format!("The user did not allow this and said: {}", answer.trim()))),
             }
         }
+    }
+}
+
+/// Finishes the reply's last line, so that something else can follow.
+fn end_line(markdown: &mut Option<Markdown>, line_open: &mut bool) {
+    let open = std::mem::take(line_open);
+    match markdown {
+        Some(markdown) => print!("{}", markdown.finish()),
+        None if open => println!(),
+        None => {}
+    }
+}
+
+/// Says in a few words what a tool found; the model gets all of it.
+fn summary(name: &str, output: &str) -> String {
+    let what = match name {
+        "read_file" => "line",
+        "list_dir" => "entry",
+        "glob" => "file",
+        "grep" => "match",
+        _ => return output.into(),
+    };
+    let count = output.lines().filter(|l| !l.starts_with('[')).count();
+    match (count, what) {
+        (0, _) => output.into(),
+        (1, _) => format!("1 {what}"),
+        (n, "entry") => format!("{n} entries"),
+        (n, "match") => format!("{n} matches"),
+        (n, _) => format!("{n} {what}s"),
     }
 }
 

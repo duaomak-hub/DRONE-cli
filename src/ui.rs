@@ -1,6 +1,8 @@
 //! Terminal output. Colour is dropped automatically when the output is not a terminal.
 
 use std::io::{IsTerminal, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anstream::{eprint, eprintln};
 
@@ -48,20 +50,21 @@ pub fn error(text: &str) {
     eprintln!("{RED}error:{RESET} {}", clean(text));
 }
 
-pub fn tool(name: &str, detail: &str) {
-    eprintln!("{CYAN}●{RESET} {BOLD}{}{RESET} {}", clean(name), one_line(detail, 100));
+/// What the model is doing, such as `● Edit src/main.rs`.
+pub fn tool(label: &str, detail: &str) {
+    eprintln!("{CYAN}●{RESET} {BOLD}{}{RESET} {}", clean(label), one_line(detail, 100));
 }
 
 pub fn tool_result(output: &str, is_error: bool) {
     let colour = if is_error { RED } else { DIM };
-    eprintln!("  {colour}⎿ {}{RESET}", one_line(output, 100));
+    eprintln!("  {colour}└ {}{RESET}", one_line(output, 100));
 }
 
 /// Shows the end of a command's output, which is where the result and the errors are.
 pub fn command_result(output: &str, is_error: bool) {
     let colour = if is_error { RED } else { DIM };
     for (i, line) in last_lines(output, 6).iter().enumerate() {
-        eprintln!("  {colour}{} {line}{RESET}", if i == 0 { "⎿" } else { " " });
+        eprintln!("  {colour}{} {line}{RESET}", if i == 0 { "└" } else { " " });
     }
 }
 
@@ -79,8 +82,12 @@ fn shorten(line: &str, max: usize) -> String {
 pub fn diff(old: &str, new: &str) {
     const MAX_LINES: usize = 200;
     let diff = similar::TextDiff::from_lines(old, new);
+    let digits = old.lines().count().max(new.lines().count()).to_string().len();
     let mut shown = 0;
-    for group in diff.grouped_ops(3) {
+    for (i, group) in diff.grouped_ops(3).iter().enumerate() {
+        if i > 0 && shown < MAX_LINES {
+            eprintln!("  {DIM}{:>digits$}{RESET}", "⋮");
+        }
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
             shown += 1;
             if shown > MAX_LINES {
@@ -91,7 +98,9 @@ pub fn diff(old: &str, new: &str) {
                 similar::ChangeTag::Insert => ("+", GREEN),
                 similar::ChangeTag::Equal => (" ", DIM),
             };
-            eprintln!("  {colour}{sign} {}{RESET}", clean(change.value().trim_end_matches(['\r', '\n'])));
+            let number = change.new_index().or(change.old_index()).unwrap_or(0) + 1;
+            let text = clean(change.value().trim_end_matches(['\r', '\n']));
+            eprintln!("  {DIM}{number:>digits$}{RESET} {colour}{sign} {text}{RESET}");
         }
     }
     if shown > MAX_LINES {
@@ -99,25 +108,74 @@ pub fn diff(old: &str, new: &str) {
     }
 }
 
-/// A "thinking" line that disappears when the first output arrives.
+/// How many lines were added and removed, such as `+3 -1`.
+pub fn diff_size(old: &str, new: &str) -> String {
+    let diff = similar::TextDiff::from_lines(old, new);
+    let count = |tag| diff.iter_all_changes().filter(|c| c.tag() == tag).count();
+    format!("+{} -{}", count(similar::ChangeTag::Insert), count(similar::ChangeTag::Delete))
+}
+
+/// The width for text: that of the terminal, but not so wide that it is hard to read.
+pub fn width() -> usize {
+    terminal_size::terminal_size().map_or(80, |(w, _)| usize::from(w.0)).min(100)
+}
+
+pub fn banner(model: &str, provider: &str, dir: &str, mode: &str) {
+    let version = env!("CARGO_PKG_VERSION");
+    let (model, provider, dir) = (clean(model), clean(provider), clean(dir));
+    eprintln!();
+    eprintln!("  {CYAN}═╦═   ═╦═{RESET}   {BOLD}DRONE{RESET} {DIM}v{version}{RESET}");
+    eprintln!("  {CYAN} ╚══{BOLD}█{RESET}{CYAN}══╝ {RESET}   {model} {DIM}via{RESET} {provider}");
+    eprintln!("  {CYAN}   ┘ └   {RESET}   {DIM}{dir}{RESET}");
+    eprintln!();
+    eprintln!("  {DIM}mode{RESET} {mode}   {CYAN}/help{RESET} {DIM}commands   {RESET}{CYAN}Ctrl+C{RESET} {DIM}stop{RESET}");
+    eprintln!();
+}
+
+/// `1234` as `1.2k`.
+pub fn short_number(n: u64) -> String {
+    match n {
+        0..1000 => n.to_string(),
+        1000..999_950 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// An animated line with the time so far. It disappears when it is cleared or dropped.
 pub struct Status {
-    visible: bool,
+    running: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
 }
 
 impl Status {
-    pub fn start(text: &str) -> Self {
-        let visible = std::io::stderr().is_terminal() && std::io::stdout().is_terminal();
-        if visible {
-            eprint!("{DIM}{text}{RESET}");
-            let _ = std::io::stderr().flush();
+    pub fn start(text: &'static str) -> Self {
+        if !std::io::stderr().is_terminal() || !std::io::stdout().is_terminal() {
+            return Self { running: None };
         }
-        Self { visible }
-    }
-
-    pub fn clear(&mut self) {
-        if std::mem::take(&mut self.visible) {
+        // The fonts of the old Windows console have no Braille.
+        let old_console = cfg!(windows) && std::env::var_os("WT_SESSION").is_none();
+        let frames: Vec<char> = if old_console { "-\\|/" } else { "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" }.chars().collect();
+        let (stop, stopped) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let started = Instant::now();
+            for frame in frames.iter().cycle() {
+                let seconds = started.elapsed().as_secs();
+                eprint!("\r\x1b[2K{CYAN}{frame}{RESET} {DIM}{text} {seconds}s{RESET}");
+                let _ = std::io::stderr().flush();
+                if stopped.recv_timeout(Duration::from_millis(100)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
+        });
+        Self { running: Some((stop, thread)) }
+    }
+
+    /// Returns once the line is gone, so that it can not mix with what is shown next.
+    pub fn clear(&mut self) {
+        if let Some((stop, thread)) = self.running.take() {
+            drop(stop);
+            let _ = thread.join();
         }
     }
 }
@@ -135,6 +193,12 @@ mod tests {
     #[test]
     fn clean_removes_terminal_tricks() {
         assert_eq!(clean("rm -rf /\r\x1b[2Kls\u{202e}\u{9b}x\n\tok é"), "rm -rf /[2Klsx\n\tok é");
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!([999, 1234, 999_949, 999_950].map(short_number), ["999", "1.2k", "999.9k", "1.0M"]);
+        assert_eq!(diff_size("a\nb\n", "a\nc\nd\n"), "+2 -1");
     }
 
     #[test]
