@@ -57,6 +57,25 @@ pub fn tool_result(output: &str, is_error: bool) {
     eprintln!("  {colour}⎿ {}{RESET}", one_line(output, 100));
 }
 
+/// Shows the end of a command's output, which is where the result and the errors are.
+pub fn command_result(output: &str, is_error: bool) {
+    let colour = if is_error { RED } else { DIM };
+    for (i, line) in last_lines(output, 6).iter().enumerate() {
+        eprintln!("  {colour}{} {line}{RESET}", if i == 0 { "⎿" } else { " " });
+    }
+}
+
+fn last_lines(output: &str, max: usize) -> Vec<String> {
+    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    let hidden = lines.len().saturating_sub(max);
+    let more = (hidden > 0).then(|| format!("… {hidden} more lines"));
+    more.into_iter().chain(lines[hidden..].iter().map(|l| shorten(&clean(l.trim_end()), 100))).collect()
+}
+
+fn shorten(line: &str, max: usize) -> String {
+    if line.chars().count() > max { format!("{}…", line.chars().take(max).collect::<String>()) } else { line.into() }
+}
+
 pub fn diff(old: &str, new: &str) {
     const MAX_LINES: usize = 200;
     let diff = similar::TextDiff::from_lines(old, new);
@@ -116,6 +135,12 @@ mod tests {
     #[test]
     fn clean_removes_terminal_tricks() {
         assert_eq!(clean("rm -rf /\r\x1b[2Kls\u{202e}\u{9b}x\n\tok é"), "rm -rf /[2Klsx\n\tok é");
+    }
+
+    #[test]
+    fn last_lines_keeps_the_end() {
+        assert_eq!(last_lines("a\n\n  b\n", 2), ["a", "  b"]);
+        assert_eq!(last_lines("a\nb\nc\n[exit code 1]", 2), ["… 2 more lines", "c", "[exit code 1]"]);
     }
 
     #[test]

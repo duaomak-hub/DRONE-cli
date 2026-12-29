@@ -263,7 +263,11 @@ impl Agent {
                     Err(e) => (format!("{e:#}"), true),
                 }
             };
-            ui::tool_result(&text, is_error);
+            if call.name == "run_command" {
+                ui::command_result(&text, is_error);
+            } else {
+                ui::tool_result(&text, is_error);
+            }
             results.push(ToolOutput { id: call.id, name: call.name, text, is_error });
         }
         (results, interrupted)
