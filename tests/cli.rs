@@ -280,3 +280,22 @@ fn login_use_models_logout() {
     let setup = Setup::new("openai", &server.url);
     assert_eq!(stdout(&setup.run(&["models"])), "m1\nm2\n");
 }
+
+#[test]
+fn reads_a_pipe_but_does_not_wait_for_a_silent_one() {
+    let server = serve(vec![openai(json!({"content": "a"}), "stop"), openai(json!({"content": "b"}), "stop")]);
+    let setup = Setup::new("openai", &server.url);
+    let start = |args: &[&str]| {
+        setup.command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let mut child = start(&["-p", "review"]);
+    child.stdin.take().unwrap().write_all(b"the diff").unwrap();
+    assert_eq!(stdout(&child.wait_with_output().unwrap()), "a\n");
+
+    let mut child = start(&["-p", "hello"]);
+    let _open = child.stdin.take();
+    assert_eq!(stdout(&child.wait_with_output().unwrap()), "b\n");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0].2["messages"][1]["content"], "review\n\nthe diff");
+    assert_eq!(requests[1].2["messages"][1]["content"], "hello");
+}

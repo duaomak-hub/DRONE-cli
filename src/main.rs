@@ -224,8 +224,7 @@ async fn chat(cli: Cli, config: Config) -> Result<i32> {
     if !interactive {
         let mut prompt = cli.prompt.unwrap_or_default();
         if !std::io::stdin().is_terminal() {
-            let mut input = String::new();
-            std::io::stdin().read_to_string(&mut input).context("standard input is not text")?;
+            let input = read_input(!prompt.trim().is_empty())?;
             if !input.trim().is_empty() {
                 prompt = format!("{prompt}\n\n{input}").trim().into();
             }
@@ -241,6 +240,36 @@ async fn chat(cli: Cli, config: Config) -> Result<i32> {
     }
     repl(agent, &config, cli.prompt).await?;
     Ok(0)
+}
+
+/// Reads all of standard input. A program that starts DRONE may leave its input open without ever
+/// writing to it, so if the input is optional, silence at the start means that there is none.
+fn read_input(optional: bool) -> Result<String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        loop {
+            let part = std::io::stdin().read(&mut buffer).map(|n| buffer[..n].to_vec());
+            let last = !matches!(&part, Ok(part) if !part.is_empty());
+            if send.send(part).is_err() || last {
+                return;
+            }
+        }
+    });
+    let mut input = Vec::new();
+    if optional {
+        match receive.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(part) => input = part?,
+            Err(_) => {
+                ui::note("Nothing arrived on standard input, so it is ignored.");
+                return Ok(String::new());
+            }
+        }
+    }
+    for part in receive {
+        input.extend(part?);
+    }
+    String::from_utf8(input).context("standard input is not text")
 }
 
 async fn repl(mut agent: Agent, config: &Config, mut prompt: Option<String>) -> Result<()> {
